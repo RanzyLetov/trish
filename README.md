@@ -1,50 +1,51 @@
 # Trish Core
 
-Ядро лаунчера приложений Trish: публичный контракт и независимый от ОС и UI
-бекенд поиска, ранжирования и активации результатов.
+The core of the Trish application launcher: the public contract and an
+OS- and UI-independent backend for searching, ranking, and activating results.
 
-Репозиторий содержит только ядро. Интерфейс, Wayland-оболочка, системный
-адаптер и IPC-демон живут в отдельных проектах и подключают ядро как
-Cargo-зависимость.
+This repository contains only the core. The interface, Wayland shell, system
+adapter, and IPC daemon live in separate projects and depend on the core as a
+Cargo dependency.
 
-## Структура проекта
+## Project structure
 
 ```text
 .
 ├── Cargo.toml                  # workspace
 ├── README.md
 ├── docs/
-│   └── architecture.md         # устройство ядра и портов
+│   └── architecture.md         # core architecture and ports
 └── crates/
-    ├── trish-api/              # публичный контракт без ОС и UI
-    │   └── src/lib.rs          # Backend, SearchRequest/Response, ResultItem, ошибки
-    └── trish-backend/          # ядро без зависимости от ОС
+    ├── trish-api/              # public contract without OS or UI
+    │   └── src/lib.rs          # Backend, SearchRequest/Response, ResultItem, errors
+    └── trish-backend/          # OS-independent core
         ├── src/
-        │   ├── backend.rs      # DefaultBackend: поиск, кэши, активация
-        │   ├── search.rs       # фильтрация и ранжирование
-        │   ├── system/mod.rs   # порты AppCatalog, IconResolver, AppLauncher, Clipboard
+        │   ├── backend.rs      # DefaultBackend: search, caches, activation
+        │   ├── search.rs       # filtering and ranking
+        │   ├── system/mod.rs   # AppCatalog, IconResolver, AppLauncher, Clipboard ports
         │   └── lib.rs
-        └── tests/              # тесты бекенда с поддельными портами
+        └── tests/              # backend tests with fake ports
 ```
 
-## Зависимости
+## Dependencies
 
-`trish-api` зависит только от `serde`. `trish-backend` зависит только от
-`trish-api`. Ни ОС, ни UI-фреймворков, ни внешних утилит в ядре нет.
+`trish-api` depends only on `serde`. `trish-backend` depends only on
+`trish-api`. There is no OS code, no UI frameworks, and no external utilities
+in the core.
 
-## Сборка и тесты
+## Build and tests
 
 ```sh
 cargo test --workspace
 cargo test -p trish-backend
 ```
 
-## Использование
+## Usage
 
-Ядро работает с системой только через порты `trish_backend::system`:
-`AppCatalog`, `IconResolver`, `AppLauncher`, `Clipboard`. Системный адаптер
-реализует эти трейты и собирает `SystemPorts`, после чего передаёт его в
-`DefaultBackend`:
+The core interacts with the system only through the
+`trish_backend::system` ports: `AppCatalog`, `IconResolver`, `AppLauncher`,
+`Clipboard`. A system adapter implements these traits and assembles
+`SystemPorts`, then passes it to `DefaultBackend`:
 
 ```rust
 use std::sync::Arc;
@@ -54,20 +55,20 @@ let ports = SystemPorts::new(apps, icons, launcher, clipboard);
 let backend = DefaultBackend::new(ports);
 ```
 
-Дальше потребитель (UI, демон, CLI) работает с бекендом через трейт
-`trish_api::Backend`: `search`, `refresh`, `activate`. Типы контракта
-сериализуются через `serde` и пригодны для передачи через IPC.
+The consumer (UI, daemon, CLI) then works with the backend through the
+`trish_api::Backend` trait: `search`, `refresh`, `activate`. Contract types
+are serialized with `serde` and are suitable for transmission over IPC.
 
-## Порты
+## Ports
 
-| Порт | Ответственность |
-|------|-----------------|
-| `AppCatalog` | список приложений (`AppRecord`) |
-| `IconResolver` | путь к существующему файлу иконки |
-| `AppLauncher` | запуск приложения (`AppRecord::command`) |
-| `Clipboard` | список истории (`ClipboardRecord`), чтение и запись `ClipboardContent` |
+| Port | Responsibility |
+|------|----------------|
+| `AppCatalog` | list of applications (`AppRecord`) |
+| `IconResolver` | path to an existing icon file |
+| `AppLauncher` | launch an application (`AppRecord::command`) |
+| `Clipboard` | history list (`ClipboardRecord`), reading and writing `ClipboardContent` |
 
-## Документация
+## Documentation
 
-Подробное описание контракта, потоков данных и инвариантов —
-в [`docs/architecture.md`](docs/architecture.md).
+See [`docs/architecture.md`](docs/architecture.md) for a detailed description
+of the contract, data flows, and invariants.
