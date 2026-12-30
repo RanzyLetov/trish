@@ -41,7 +41,7 @@ repository as a Cargo dependency.
 `trish-api`. There is no OS code, no UI frameworks, and no external utilities
 in the core.
 
-The daemon depends on the core plus `serde_json`, `signal-hook`, and
+The daemon depends on the core plus `serde_json`, `libc`, and
 `trish-platform-linux`. On Wayland, the Linux adapter uses external tools at
 runtime:
 

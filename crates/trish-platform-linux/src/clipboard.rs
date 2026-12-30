@@ -1,10 +1,12 @@
 //! Clipboard history through `stash` and writes back through `wl-copy`.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use trish_api::ClipboardKind;
 use trish_backend::system::{Clipboard, ClipboardContent, ClipboardRecord, SystemError};
@@ -15,14 +17,12 @@ use trish_backend::system::{Clipboard, ClipboardContent, ClipboardRecord, System
 pub struct StashClipboard {
     stash_bin: PathBuf,
     wl_copy_bin: PathBuf,
+    image_cache: Arc<Mutex<HashMap<String, PathBuf>>>,
 }
 
 impl Default for StashClipboard {
     fn default() -> Self {
-        Self {
-            stash_bin: PathBuf::from("stash"),
-            wl_copy_bin: PathBuf::from("wl-copy"),
-        }
+        Self::new("stash", "wl-copy")
     }
 }
 
@@ -32,7 +32,33 @@ impl StashClipboard {
         Self {
             stash_bin: stash_bin.into(),
             wl_copy_bin: wl_copy_bin.into(),
+            image_cache: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    fn cached_image(&self, id: &str) -> Option<PathBuf> {
+        let mut cache = self
+            .image_cache
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let path = cache.get(id)?.clone();
+        if path.is_file() {
+            Some(path)
+        } else {
+            cache.remove(id);
+            None
+        }
+    }
+
+    fn store_image(&self, id: &str, path: &Path) {
+        let mut cache = self
+            .image_cache
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if cache.len() >= 1024 {
+            cache.clear();
+        }
+        cache.insert(id.to_string(), path.to_path_buf());
     }
 
     fn run_stash(&self, args: &[&str]) -> Result<String, SystemError> {
@@ -60,6 +86,9 @@ impl StashClipboard {
     }
 
     fn resolve_image_path(&self, id: &str) -> Result<Option<PathBuf>, SystemError> {
+        if let Some(path) = self.cached_image(id) {
+            return Ok(Some(path));
+        }
         let output = self.run_stash(&["--get-id", id])?;
         let Some(content) = parse_entry_output(&output, id) else {
             return Ok(None);
@@ -69,7 +98,12 @@ impl StashClipboard {
             return Ok(None);
         }
         let path = PathBuf::from(line);
-        Ok(path.is_file().then_some(path))
+        if path.is_file() {
+            self.store_image(id, &path);
+            Ok(Some(path))
+        } else {
+            Ok(None)
+        }
     }
 
     fn write_stdin(&self, args: &[&str], input: &[u8]) -> Result<(), SystemError> {
@@ -146,7 +180,11 @@ impl Clipboard for StashClipboard {
                 continue;
             }
             if record.preview.contains('…') || record.preview.ends_with("...") {
-                pending.push(index);
+                if let Some(path) = self.cached_image(&record.id) {
+                    record.image = Some(path);
+                } else {
+                    pending.push(index);
+                }
             }
         }
         if pending.len() == 1 {
@@ -382,6 +420,36 @@ mod tests {
             clipboard.content("../bad", ClipboardKind::Text).unwrap(),
             None
         );
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn caches_resolved_image_paths_between_listings() {
+        let base = temp_dir("image-cache");
+        fs::create_dir_all(&base).unwrap();
+        let image = base.join("demo.png");
+        fs::write(&image, b"png").unwrap();
+        let counter = base.join("calls");
+        let script = base.join("stash");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in\n  --list) printf '7\\t%s...\\n' \"$2\" ;;\n  --get-id) echo x >> '{}'; printf '7::%s\\n' '{}' ;;\n  *) exit 2 ;;\nesac\n",
+                counter.display(),
+                image.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let clipboard = StashClipboard::new(&script, "/bin/true");
+        for _ in 0..2 {
+            let records = clipboard.list(ClipboardKind::Images).unwrap();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].image.as_deref(), Some(image.as_path()));
+        }
+        assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 1);
 
         let _ = fs::remove_dir_all(base);
     }

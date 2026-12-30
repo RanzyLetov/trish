@@ -1,5 +1,6 @@
 //! Application catalog from `.desktop` files.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -147,14 +148,14 @@ fn app_record_from_desktop_with(
     if entry.kind.as_deref() != Some("Application") || entry.hidden || entry.no_display {
         return None;
     }
-    let name = entry.name.filter(|value| !value.is_empty())?;
+    let name = entry.name.filter(|value| !value.is_empty())?.into_owned();
     let exec = entry.exec.filter(|value| !value.is_empty())?;
     if let Some(try_exec) = entry.try_exec.as_deref().filter(|value| !value.is_empty())
         && !ctx.executable_in_path(try_exec)
     {
         return None;
     }
-    let mut command = parse_exec(&exec);
+    let mut command = parse_exec(exec.as_ref());
     if command.is_empty() {
         return None;
     }
@@ -176,8 +177,8 @@ fn app_record_from_desktop_with(
         prefix.append(&mut command);
         command = prefix;
     }
-    if let Some(path) = entry.path.filter(|value| !value.is_empty())
-        && Path::new(&path).is_dir()
+    if let Some(path) = entry.path.as_deref().filter(|value| !value.is_empty())
+        && Path::new(path).is_dir()
     {
         let original = command;
         command = vec![
@@ -185,12 +186,15 @@ fn app_record_from_desktop_with(
             "-c".to_string(),
             "cd -- \"$1\" || exit 1; shift; exec \"$@\"".to_string(),
             "sh".to_string(),
-            path,
+            path.to_string(),
         ];
         command.extend(original);
     }
 
-    let icon = entry.icon.filter(|value| !value.is_empty());
+    let icon = entry
+        .icon
+        .filter(|value| !value.is_empty())
+        .map(Cow::into_owned);
     let icon_fallback = desktop_id
         .strip_suffix(".desktop")
         .filter(|value| !value.is_empty())
@@ -208,19 +212,19 @@ fn app_record_from_desktop_with(
 }
 
 #[derive(Debug, Default)]
-struct DesktopEntry {
-    kind: Option<String>,
-    name: Option<String>,
-    exec: Option<String>,
-    icon: Option<String>,
+struct DesktopEntry<'a> {
+    kind: Option<Cow<'a, str>>,
+    name: Option<Cow<'a, str>>,
+    exec: Option<Cow<'a, str>>,
+    icon: Option<Cow<'a, str>>,
     hidden: bool,
     no_display: bool,
     terminal: bool,
-    try_exec: Option<String>,
-    path: Option<String>,
+    try_exec: Option<Cow<'a, str>>,
+    path: Option<Cow<'a, str>>,
 }
 
-fn parse_entry(content: &str) -> Option<DesktopEntry> {
+fn parse_entry(content: &str) -> Option<DesktopEntry<'_>> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut entry = DesktopEntry::default();
     let mut in_desktop_group = false;
@@ -261,7 +265,10 @@ fn parse_entry(content: &str) -> Option<DesktopEntry> {
     Some(entry)
 }
 
-fn unescape_value(value: &str) -> String {
+fn unescape_value(value: &str) -> Cow<'_, str> {
+    if !value.as_bytes().contains(&b'\\') {
+        return Cow::Borrowed(value);
+    }
     let mut out = String::with_capacity(value.len());
     let mut chars = value.chars();
     while let Some(ch) = chars.next() {
@@ -282,7 +289,7 @@ fn unescape_value(value: &str) -> String {
             None => out.push('\\'),
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Parses the `Exec` field per the Desktop Entry rules: quoting, escaping, and
@@ -476,7 +483,7 @@ Exec=another
             vec!["/opt/My App/bin/tool", "--title", "Hello \"world\""]
         );
         assert_eq!(
-            unescape_value(r"Line\sone\nTwo\\three"),
+            unescape_value(r"Line\sone\nTwo\\three").as_ref(),
             "Line one\nTwo\\three"
         );
     }

@@ -6,7 +6,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use trish_api::Backend;
 use trish_backend::DefaultBackend;
@@ -32,19 +32,46 @@ fn run() -> Result<(), Box<dyn Error>> {
     let backend: Arc<dyn Backend> =
         Arc::new(DefaultBackend::new(trish_platform_linux::system_ports()));
     let (signal_read, signal_write) = UnixStream::pair()?;
-    let _sigterm = signal_hook::low_level::pipe::register(
-        signal_hook::consts::SIGTERM,
-        signal_write.try_clone()?,
-    )?;
-    let _sigint =
-        signal_hook::low_level::pipe::register(signal_hook::consts::SIGINT, signal_write)?;
+    signal_write.set_nonblocking(true)?;
+    install_signal_handlers(signal_write.as_raw_fd())?;
     let shutdown = Arc::new(AtomicBool::new(false));
 
     eprintln!("trish-backendd: listening on {}", socket.display());
     let result = serve_listener_with_wakeup(listener, backend, shutdown, signal_read.as_raw_fd());
+    SIGNAL_FD.store(-1, Ordering::Relaxed);
+    drop(signal_write);
     cleanup_socket(&socket);
     result?;
     eprintln!("trish-backendd: stopped");
+    Ok(())
+}
+
+static SIGNAL_FD: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn handle_signal(_signal: libc::c_int) {
+    let fd = SIGNAL_FD.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let byte = 1u8;
+        // `write` is async-signal-safe; the read end stays open until shutdown.
+        unsafe {
+            libc::write(fd, (&byte as *const u8).cast(), 1);
+        }
+    }
+}
+
+fn install_signal_handlers(wake_fd: std::os::unix::io::RawFd) -> std::io::Result<()> {
+    SIGNAL_FD.store(wake_fd, Ordering::Relaxed);
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = handle_signal as *const () as usize;
+        unsafe {
+            libc::sigemptyset(&mut action.sa_mask);
+        }
+        action.sa_flags = 0;
+        if unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
     Ok(())
 }
 
