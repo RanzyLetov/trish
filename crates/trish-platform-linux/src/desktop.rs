@@ -1,6 +1,6 @@
 //! Application catalog from `.desktop` files.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -53,15 +53,13 @@ impl AppCatalog for LinuxAppCatalog {
         };
         let mut seen = HashSet::new();
         let mut apps = Vec::new();
+        let mut ctx = ScanContext::new();
         for dir in &dirs {
-            scan_dir(dir, dir, 0, &mut seen, &mut apps);
+            scan_dir(dir, dir, 0, &mut seen, &mut apps, &mut ctx);
         }
-        apps.sort_by(|a, b| {
-            a.name
-                .to_lowercase()
-                .cmp(&b.name.to_lowercase())
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        // Two stable sorts avoid allocating lowercase keys on every comparison.
+        apps.sort_by(|a, b| a.id.cmp(&b.id));
+        apps.sort_by_cached_key(|app| app.name.to_lowercase());
         Ok(apps)
     }
 }
@@ -72,6 +70,7 @@ fn scan_dir(
     depth: usize,
     seen: &mut HashSet<String>,
     out: &mut Vec<AppRecord>,
+    ctx: &mut ScanContext,
 ) {
     if depth > 6 {
         return;
@@ -81,14 +80,22 @@ fn scan_dir(
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        let Ok(metadata) = fs::metadata(&path) else {
+        let Ok(file_type) = entry.file_type() else {
             continue;
         };
-        if metadata.is_dir() {
-            scan_dir(root, &path, depth + 1, seen, out);
+        let (is_dir, is_file) = if file_type.is_symlink() {
+            match fs::metadata(&path) {
+                Ok(metadata) => (metadata.is_dir(), metadata.is_file()),
+                Err(_) => continue,
+            }
+        } else {
+            (file_type.is_dir(), file_type.is_file())
+        };
+        if is_dir {
+            scan_dir(root, &path, depth + 1, seen, out, ctx);
             continue;
         }
-        if !metadata.is_file() || path.extension().and_then(|ext| ext.to_str()) != Some("desktop") {
+        if !is_file || path.extension().and_then(|ext| ext.to_str()) != Some("desktop") {
             continue;
         }
         let Some(relative) = path.strip_prefix(root).ok() else {
@@ -104,7 +111,7 @@ fn scan_dir(
             continue;
         };
         let content = String::from_utf8_lossy(&bytes);
-        if let Some(record) = app_record_from_desktop(&desktop_id, &content) {
+        if let Some(record) = app_record_from_desktop_with(&desktop_id, &content, ctx) {
             out.push(record);
         }
     }
@@ -125,7 +132,17 @@ fn desktop_id(relative: &Path) -> Option<String> {
     Some(parts.join("-"))
 }
 
+#[cfg(test)]
 fn app_record_from_desktop(desktop_id: &str, content: &str) -> Option<AppRecord> {
+    let mut ctx = ScanContext::new();
+    app_record_from_desktop_with(desktop_id, content, &mut ctx)
+}
+
+fn app_record_from_desktop_with(
+    desktop_id: &str,
+    content: &str,
+    ctx: &mut ScanContext,
+) -> Option<AppRecord> {
     let entry = parse_entry(content)?;
     if entry.kind.as_deref() != Some("Application") || entry.hidden || entry.no_display {
         return None;
@@ -133,7 +150,7 @@ fn app_record_from_desktop(desktop_id: &str, content: &str) -> Option<AppRecord>
     let name = entry.name.filter(|value| !value.is_empty())?;
     let exec = entry.exec.filter(|value| !value.is_empty())?;
     if let Some(try_exec) = entry.try_exec.as_deref().filter(|value| !value.is_empty())
-        && !executable_in_path(try_exec)
+        && !ctx.executable_in_path(try_exec)
     {
         return None;
     }
@@ -154,7 +171,7 @@ fn app_record_from_desktop(desktop_id: &str, content: &str) -> Option<AppRecord>
         });
 
     if entry.terminal
-        && let Some(mut prefix) = find_terminal()
+        && let Some(mut prefix) = ctx.find_terminal()
     {
         prefix.append(&mut command);
         command = prefix;
@@ -226,17 +243,17 @@ fn parse_entry(content: &str) -> Option<DesktopEntry> {
         if key.contains('[') {
             continue;
         }
-        let value = unescape_value(value.trim());
+        let raw_value = value.trim();
         match key {
-            "Type" => entry.kind = Some(value),
-            "Name" => entry.name = Some(value),
-            "Exec" => entry.exec = Some(value),
-            "Icon" => entry.icon = Some(value),
-            "Hidden" => entry.hidden = value.eq_ignore_ascii_case("true"),
-            "NoDisplay" => entry.no_display = value.eq_ignore_ascii_case("true"),
-            "Terminal" => entry.terminal = value.eq_ignore_ascii_case("true"),
-            "TryExec" => entry.try_exec = Some(value),
-            "Path" => entry.path = Some(value),
+            "Type" => entry.kind = Some(unescape_value(raw_value)),
+            "Name" => entry.name = Some(unescape_value(raw_value)),
+            "Exec" => entry.exec = Some(unescape_value(raw_value)),
+            "Icon" => entry.icon = Some(unescape_value(raw_value)),
+            "Hidden" => entry.hidden = raw_value.eq_ignore_ascii_case("true"),
+            "NoDisplay" => entry.no_display = raw_value.eq_ignore_ascii_case("true"),
+            "Terminal" => entry.terminal = raw_value.eq_ignore_ascii_case("true"),
+            "TryExec" => entry.try_exec = Some(unescape_value(raw_value)),
+            "Path" => entry.path = Some(unescape_value(raw_value)),
             _ => {}
         }
     }
@@ -322,51 +339,84 @@ fn parse_exec(exec: &str) -> Vec<String> {
     args
 }
 
-fn executable_in_path(command: &str) -> bool {
-    let path = Path::new(command);
-    if path.is_absolute() || command.contains('/') {
-        return is_executable(path);
+struct ScanContext {
+    path_dirs: Vec<PathBuf>,
+    executable_cache: HashMap<String, bool>,
+    terminal: Option<Option<Vec<String>>>,
+}
+
+impl ScanContext {
+    fn new() -> Self {
+        let path_dirs = std::env::var_os("PATH")
+            .map(|paths| std::env::split_paths(&paths).collect())
+            .unwrap_or_default();
+        Self {
+            path_dirs,
+            executable_cache: HashMap::new(),
+            terminal: None,
+        }
     }
-    let Some(paths) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&paths).any(|dir| is_executable(&dir.join(command)))
+
+    fn executable_in_path(&mut self, command: &str) -> bool {
+        let path = Path::new(command);
+        if path.is_absolute() || command.contains('/') {
+            return is_executable(path);
+        }
+        if let Some(&cached) = self.executable_cache.get(command) {
+            return cached;
+        }
+        let found = self
+            .path_dirs
+            .iter()
+            .any(|dir| is_executable(&dir.join(command)));
+        self.executable_cache.insert(command.to_string(), found);
+        found
+    }
+
+    fn find_terminal(&mut self) -> Option<Vec<String>> {
+        if let Some(cached) = &self.terminal {
+            return cached.clone();
+        }
+        let terminal = self.detect_terminal();
+        self.terminal = Some(terminal.clone());
+        terminal
+    }
+
+    fn detect_terminal(&mut self) -> Option<Vec<String>> {
+        if let Some(value) = std::env::var_os("TERMINAL").filter(|value| !value.is_empty()) {
+            let text = value.to_string_lossy();
+            let mut command = parse_exec(&text);
+            if !command.is_empty() {
+                command.push("-e".to_string());
+                return Some(command);
+            }
+        }
+        const TERMINALS: &[(&str, &[&str])] = &[
+            ("xdg-terminal-exec", &[]),
+            ("x-terminal-emulator", &["-e"]),
+            ("foot", &["-e"]),
+            ("alacritty", &["-e"]),
+            ("kitty", &[]),
+            ("konsole", &["-e"]),
+            ("gnome-terminal", &["--"]),
+            ("wezterm", &["start", "--"]),
+            ("xterm", &["-e"]),
+        ];
+        for (program, args) in TERMINALS {
+            if self.executable_in_path(program) {
+                let mut command = vec![(*program).to_string()];
+                command.extend(args.iter().map(|arg| (*arg).to_string()));
+                return Some(command);
+            }
+        }
+        None
+    }
 }
 
 fn is_executable(path: &Path) -> bool {
     fs::metadata(path)
         .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
         .unwrap_or(false)
-}
-
-fn find_terminal() -> Option<Vec<String>> {
-    if let Some(value) = std::env::var_os("TERMINAL").filter(|value| !value.is_empty()) {
-        let text = value.to_string_lossy();
-        let mut command = parse_exec(&text);
-        if !command.is_empty() {
-            command.push("-e".to_string());
-            return Some(command);
-        }
-    }
-    const TERMINALS: &[(&str, &[&str])] = &[
-        ("xdg-terminal-exec", &[]),
-        ("x-terminal-emulator", &["-e"]),
-        ("foot", &["-e"]),
-        ("alacritty", &["-e"]),
-        ("kitty", &[]),
-        ("konsole", &["-e"]),
-        ("gnome-terminal", &["--"]),
-        ("wezterm", &["start", "--"]),
-        ("xterm", &["-e"]),
-    ];
-    for (program, args) in TERMINALS {
-        if executable_in_path(program) {
-            let mut command = vec![(*program).to_string()];
-            command.extend(args.iter().map(|arg| (*arg).to_string()));
-            return Some(command);
-        }
-    }
-    None
 }
 
 #[cfg(test)]

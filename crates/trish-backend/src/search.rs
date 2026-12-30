@@ -14,17 +14,25 @@ pub(crate) fn rank<'a, T>(
         return Vec::new();
     }
 
-    let mut found: Vec<(u8, usize, &'a T)> = entries
-        .iter()
-        .enumerate()
-        .filter_map(|(index, entry)| {
-            match_rank(key(entry), query_lc).map(|rank| (rank, index, entry))
-        })
-        .collect();
+    // Bucket by rank instead of sorting: four passes over the matches in
+    // rank order preserve the original entry order within each rank in O(n).
+    let mut buckets: [Vec<&'a T>; 4] = std::array::from_fn(|_| Vec::new());
+    for entry in entries {
+        if let Some(rank) = match_rank(key(entry), query_lc) {
+            buckets[rank as usize].push(entry);
+        }
+    }
 
-    found.sort_by_key(|(rank, index, _)| (*rank, *index));
-    found.truncate(limit);
-    found.into_iter().map(|(_, _, entry)| entry).collect()
+    let mut found = Vec::with_capacity(limit.min(entries.len()));
+    for bucket in buckets {
+        for entry in bucket {
+            if found.len() >= limit {
+                return found;
+            }
+            found.push(entry);
+        }
+    }
+    found
 }
 
 fn match_rank(haystack: &str, query: &str) -> Option<u8> {
@@ -34,20 +42,19 @@ fn match_rank(haystack: &str, query: &str) -> Option<u8> {
     if haystack.starts_with(query) {
         return Some(1);
     }
-    if boundary_match(haystack, query) {
-        return Some(2);
-    }
-    haystack.contains(query).then_some(3)
-}
-
-fn boundary_match(haystack: &str, query: &str) -> bool {
-    haystack.match_indices(query).any(|(index, _)| {
-        index > 0
+    let mut found = false;
+    for (index, _) in haystack.match_indices(query) {
+        found = true;
+        if index > 0
             && haystack[..index]
                 .chars()
                 .next_back()
                 .is_some_and(|ch| !ch.is_alphanumeric())
-    })
+        {
+            return Some(2);
+        }
+    }
+    found.then_some(3)
 }
 
 #[cfg(test)]

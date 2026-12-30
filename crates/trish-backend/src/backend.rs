@@ -1,8 +1,8 @@
 //! Backend implementation on top of injected system ports.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use trish_api::{
     Activation, ActivationOutcome, ApplicationItem, Backend, BackendError, ClipboardItem,
@@ -19,7 +19,6 @@ pub struct DefaultBackend {
     state: RwLock<Inner>,
     apps_load: Mutex<()>,
     clipboard_load: Mutex<()>,
-    icon_cache: RwLock<HashMap<String, Option<PathBuf>>>,
 }
 
 #[derive(Default)]
@@ -30,18 +29,17 @@ struct Inner {
 
 struct AppSnapshot {
     entries: Vec<AppEntry>,
-    index: HashMap<ItemId, usize>,
 }
 
 struct AppEntry {
     id: ItemId,
     record: AppRecord,
     name_lc: String,
+    icon: OnceLock<Option<PathBuf>>,
 }
 
 struct ClipboardSnapshot {
     entries: Vec<ClipboardEntry>,
-    index: HashMap<ItemId, usize>,
 }
 
 struct ClipboardEntry {
@@ -64,7 +62,6 @@ impl DefaultBackend {
             state: RwLock::new(Inner::default()),
             apps_load: Mutex::new(()),
             clipboard_load: Mutex::new(()),
-            icon_cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -173,20 +170,11 @@ impl DefaultBackend {
         Ok(snapshot)
     }
 
-    fn resolve_icon(&self, record: &AppRecord) -> Option<PathBuf> {
-        if let Some(cached) = self
-            .icon_cache
-            .read()
-            .ok()
-            .and_then(|cache| cache.get(&record.id).cloned())
-        {
-            return cached;
-        }
-        let resolved = self.ports.icons.resolve(record);
-        if let Ok(mut cache) = self.icon_cache.write() {
-            cache.insert(record.id.clone(), resolved.clone());
-        }
-        resolved
+    fn resolve_icon(&self, entry: &AppEntry) -> Option<PathBuf> {
+        entry
+            .icon
+            .get_or_init(|| self.ports.icons.resolve(&entry.record))
+            .clone()
     }
 
     fn search_applications(
@@ -209,7 +197,7 @@ impl DefaultBackend {
                 data: ItemData::Application(ApplicationItem {
                     title: entry.record.name.clone(),
                     subtitle: entry.record.subtitle.clone(),
-                    icon: self.resolve_icon(&entry.record),
+                    icon: self.resolve_icon(entry),
                 }),
             })
             .collect();
@@ -272,9 +260,6 @@ impl Backend for DefaultBackend {
                 let _guard = self.lock_apps_load()?;
                 let snapshot = Arc::new(self.load_apps()?);
                 self.write_state()?.apps = Some(snapshot);
-                if let Ok(mut cache) = self.icon_cache.write() {
-                    cache.clear();
-                }
             }
             SearchScope::ClipboardHistory => {
                 let _guard = self.lock_clipboard_load()?;
@@ -304,9 +289,9 @@ impl Backend for DefaultBackend {
             let state = self.read_state()?;
             state.apps.as_ref().and_then(|snapshot| {
                 snapshot
-                    .index
-                    .get(id)
-                    .and_then(|&index| snapshot.entries.get(index))
+                    .entries
+                    .iter()
+                    .find(|entry| entry.id == *id)
                     .map(|entry| entry.record.clone())
             })
         };
@@ -329,9 +314,9 @@ impl Backend for DefaultBackend {
             let state = self.read_state()?;
             state.clipboard.as_ref().and_then(|snapshot| {
                 snapshot
-                    .index
-                    .get(id)
-                    .and_then(|&index| snapshot.entries.get(index))
+                    .entries
+                    .iter()
+                    .find(|entry| entry.id == *id)
                     .map(|entry| entry.record.clone())
             })
         };
@@ -373,14 +358,11 @@ fn build_app_snapshot(records: Vec<AppRecord>) -> AppSnapshot {
         .map(|record| AppEntry {
             id: ItemId::new(format!("app:{}", record.id)),
             name_lc: record.name.to_lowercase(),
+            icon: OnceLock::new(),
             record,
         })
         .collect();
-    let mut index = HashMap::with_capacity(entries.len());
-    for (position, entry) in entries.iter().enumerate() {
-        index.entry(entry.id.clone()).or_insert(position);
-    }
-    AppSnapshot { entries, index }
+    AppSnapshot { entries }
 }
 
 fn build_clipboard_snapshot(records: Vec<ClipboardRecord>) -> ClipboardSnapshot {
@@ -392,11 +374,7 @@ fn build_clipboard_snapshot(records: Vec<ClipboardRecord>) -> ClipboardSnapshot 
             record,
         })
         .collect();
-    let mut index = HashMap::with_capacity(entries.len());
-    for (position, entry) in entries.iter().enumerate() {
-        index.entry(entry.id.clone()).or_insert(position);
-    }
-    ClipboardSnapshot { entries, index }
+    ClipboardSnapshot { entries }
 }
 
 fn merge_history(records: Vec<ClipboardRecord>) -> Vec<ClipboardRecord> {

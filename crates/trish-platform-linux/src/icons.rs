@@ -44,11 +44,13 @@ pub fn default_pixmap_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+type IconIndex = HashMap<String, (Score, PathBuf)>;
+
 /// Looks up an icon by name in freedesktop themes and `pixmaps`.
 pub struct LinuxIconResolver {
     icon_roots: Vec<PathBuf>,
     pixmap_dirs: Vec<PathBuf>,
-    index: Mutex<Option<Arc<HashMap<String, PathBuf>>>>,
+    index: Mutex<Option<Arc<IconIndex>>>,
 }
 
 impl Default for LinuxIconResolver {
@@ -67,7 +69,7 @@ impl LinuxIconResolver {
         }
     }
 
-    fn index(&self) -> Arc<HashMap<String, PathBuf>> {
+    fn index(&self) -> Arc<IconIndex> {
         let mut guard = self.index.lock().unwrap_or_else(|err| err.into_inner());
         if let Some(index) = guard.as_ref() {
             return Arc::clone(index);
@@ -82,7 +84,7 @@ impl LinuxIconResolver {
         if key.is_empty() {
             return None;
         }
-        self.index().get(key).cloned()
+        self.index().get(key).map(|(_, path)| path.clone())
     }
 }
 
@@ -126,9 +128,9 @@ fn strip_image_extension(name: &str) -> &str {
     name
 }
 
-type Score = (u8, u8, u8, u8, usize, String);
+type Score = (u8, u8, u8, u8, usize);
 
-fn build_index(icon_roots: &[PathBuf], pixmap_dirs: &[PathBuf]) -> HashMap<String, PathBuf> {
+fn build_index(icon_roots: &[PathBuf], pixmap_dirs: &[PathBuf]) -> IconIndex {
     let mut best: HashMap<String, (Score, PathBuf)> = HashMap::new();
     for (root_index, root) in icon_roots.iter().enumerate() {
         walk_dir(root, root, 0, root_index, false, &mut best);
@@ -136,9 +138,7 @@ fn build_index(icon_roots: &[PathBuf], pixmap_dirs: &[PathBuf]) -> HashMap<Strin
     for (root_index, dir) in pixmap_dirs.iter().enumerate() {
         walk_dir(dir, dir, 0, root_index, true, &mut best);
     }
-    best.into_iter()
-        .map(|(name, (_, path))| (name, path))
-        .collect()
+    best
 }
 
 fn walk_dir(
@@ -147,7 +147,7 @@ fn walk_dir(
     depth: usize,
     root_index: usize,
     pixmap: bool,
-    best: &mut HashMap<String, (Score, PathBuf)>,
+    best: &mut IconIndex,
 ) {
     if depth > 8 {
         return;
@@ -157,27 +157,37 @@ fn walk_dir(
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        let Ok(metadata) = fs::metadata(&path) else {
+        let Ok(file_type) = entry.file_type() else {
             continue;
         };
-        if metadata.is_dir() {
+        let (is_dir, is_file) = if file_type.is_symlink() {
+            match fs::metadata(&path) {
+                Ok(metadata) => (metadata.is_dir(), metadata.is_file()),
+                Err(_) => continue,
+            }
+        } else {
+            (file_type.is_dir(), file_type.is_file())
+        };
+        if is_dir {
             if depth < 8 {
                 walk_dir(root, &path, depth + 1, root_index, pixmap, best);
             }
             continue;
         }
-        if !metadata.is_file() {
+        if !is_file {
             continue;
         }
         let Some(extension) = path.extension().and_then(|ext| ext.to_str()) else {
             continue;
         };
-        let extension = extension.to_ascii_lowercase();
-        let extension_rank = match extension.as_str() {
-            "png" => 0,
-            "svg" => 1,
-            "xpm" => 2,
-            _ => continue,
+        let extension_rank = if extension.eq_ignore_ascii_case("png") {
+            0
+        } else if extension.eq_ignore_ascii_case("svg") {
+            1
+        } else if extension.eq_ignore_ascii_case("xpm") {
+            2
+        } else {
+            continue;
         };
         let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) else {
             continue;
@@ -187,52 +197,56 @@ fn walk_dir(
         }
         let relative = path.strip_prefix(root).unwrap_or(&path);
         let score = if pixmap {
-            (
-                2,
-                0,
-                0,
-                extension_rank,
-                root_index,
-                relative.to_string_lossy().into_owned(),
-            )
+            (2, 0, 0, extension_rank, root_index)
         } else {
-            let components: Vec<String> = relative
-                .components()
-                .map(|component| component.as_os_str().to_string_lossy().into_owned())
-                .collect();
-            let context_rank = if components
-                .iter()
-                .any(|component| component == "apps" || component == "applications")
-            {
-                0
-            } else {
-                1
-            };
-            let symbolic_rank = u8::from(
-                components
-                    .iter()
-                    .any(|component| component.contains("symbolic")),
-            );
-            let size_rank = components
-                .iter()
-                .filter_map(|component| size_rank(component))
-                .min()
-                .unwrap_or(10);
+            let mut context_rank = 1;
+            let mut symbolic_rank = 0;
+            let mut size = 10;
+            for component in relative.components() {
+                let Some(component) = component.as_os_str().to_str() else {
+                    continue;
+                };
+                if component == "apps" || component == "applications" {
+                    context_rank = 0;
+                }
+                if component.contains("symbolic") {
+                    symbolic_rank = 1;
+                }
+                if let Some(rank) = size_rank(component)
+                    && rank < size
+                {
+                    size = rank;
+                }
+            }
             (
                 context_rank,
                 symbolic_rank,
-                size_rank,
+                size,
                 extension_rank,
                 root_index,
-                relative.to_string_lossy().into_owned(),
             )
         };
-        let replace = best
-            .get(name)
-            .map(|(current, _)| score < *current)
-            .unwrap_or(true);
+        let replace = match best.get(name) {
+            None => true,
+            Some((current, current_path)) => {
+                if score != *current {
+                    score < *current
+                } else {
+                    let candidate_relative = relative.to_string_lossy();
+                    let current_relative = current_path
+                        .strip_prefix(root)
+                        .unwrap_or(current_path)
+                        .to_string_lossy();
+                    candidate_relative < current_relative
+                }
+            }
+        };
         if replace {
-            best.insert(name.to_string(), (score, path));
+            if let Some(existing) = best.get_mut(name) {
+                *existing = (score, path);
+            } else {
+                best.insert(name.to_string(), (score, path));
+            }
         }
     }
 }

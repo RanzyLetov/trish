@@ -17,3 +17,9 @@ serde_json = "1"
 trish-api = { path = "crates/trish-api" }
 trish-backend = { path = "crates/trish-backend" }
 trish-platform-linux = { path = "crates/trish-platform-linux" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

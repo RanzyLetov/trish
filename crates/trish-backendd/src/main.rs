@@ -1,6 +1,8 @@
 //! Trish daemon for Linux: JSON over a Unix socket on top of the shared core.
 
 use std::error::Error;
+use std::os::unix::io::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -8,7 +10,9 @@ use std::sync::atomic::AtomicBool;
 
 use trish_api::Backend;
 use trish_backend::DefaultBackend;
-use trish_backendd::{bind_socket, cleanup_socket, resolve_socket_path, serve_listener};
+use trish_backendd::{
+    bind_socket, cleanup_socket, resolve_socket_path, serve_listener_with_wakeup,
+};
 
 fn main() -> ExitCode {
     match run() {
@@ -27,12 +31,17 @@ fn run() -> Result<(), Box<dyn Error>> {
     let listener = bind_socket(&socket)?;
     let backend: Arc<dyn Backend> =
         Arc::new(DefaultBackend::new(trish_platform_linux::system_ports()));
+    let (signal_read, signal_write) = UnixStream::pair()?;
+    let _sigterm = signal_hook::low_level::pipe::register(
+        signal_hook::consts::SIGTERM,
+        signal_write.try_clone()?,
+    )?;
+    let _sigint =
+        signal_hook::low_level::pipe::register(signal_hook::consts::SIGINT, signal_write)?;
     let shutdown = Arc::new(AtomicBool::new(false));
-    signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&shutdown))?;
-    signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&shutdown))?;
 
     eprintln!("trish-backendd: listening on {}", socket.display());
-    let result = serve_listener(listener, backend, shutdown);
+    let result = serve_listener_with_wakeup(listener, backend, shutdown, signal_read.as_raw_fd());
     cleanup_socket(&socket);
     result?;
     eprintln!("trish-backendd: stopped");

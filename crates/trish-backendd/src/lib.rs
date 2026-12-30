@@ -7,16 +7,18 @@ use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use trish_api::{Backend, BackendError, ItemId, SearchRequest, SearchScope};
+use serde::{Deserialize, Serialize, Serializer};
+use serde_json::Value;
+use trish_api::{
+    Activation, Backend, BackendError, ItemId, SearchRequest, SearchResponse, SearchScope,
+};
 
 /// Request from the interface to the daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,40 +81,95 @@ impl Response {
     }
 }
 
-/// Handles a single request against the backend.
-pub fn handle_request(backend: &dyn Backend, request: Request) -> Response {
-    match request {
-        Request::Ping => Response::success(json!({ "pong": true })),
-        Request::Refresh { scope } => match backend.refresh(scope) {
-            Ok(()) => Response::success(json!({ "scope": scope })),
-            Err(error) => Response::failure(error),
-        },
-        Request::Search { scope, query } => {
-            let request = SearchRequest { scope, query };
-            match backend.search(&request) {
-                Ok(response) => Response::success(response),
-                Err(error) => Response::failure(error),
-            }
+#[derive(Serialize)]
+struct PongResult {
+    pong: bool,
+}
+
+#[derive(Serialize)]
+struct RefreshResult {
+    scope: SearchScope,
+}
+
+enum WireResult {
+    Pong,
+    Refresh { scope: SearchScope },
+    Search(SearchResponse),
+    Activation(Activation),
+}
+
+impl Serialize for WireResult {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            Self::Pong => PongResult { pong: true }.serialize(serializer),
+            Self::Refresh { scope } => RefreshResult { scope: *scope }.serialize(serializer),
+            Self::Search(response) => response.serialize(serializer),
+            Self::Activation(activation) => activation.serialize(serializer),
         }
-        Request::Activate { id } => match backend.activate(&id) {
-            Ok(activation) => Response::success(activation),
-            Err(error) => Response::failure(error),
-        },
     }
 }
 
-fn handle_line(backend: &dyn Backend, line: &str) -> Option<Response> {
-    let line = line.trim();
-    if line.is_empty() {
-        return None;
+#[derive(Serialize)]
+struct SuccessEnvelope<'a, T: Serialize> {
+    ok: bool,
+    result: &'a T,
+}
+
+#[derive(Serialize)]
+struct ErrorEnvelope<'a> {
+    ok: bool,
+    error: &'a BackendError,
+}
+
+fn dispatch_request(backend: &dyn Backend, request: Request) -> Result<WireResult, BackendError> {
+    match request {
+        Request::Ping => Ok(WireResult::Pong),
+        Request::Refresh { scope } => {
+            backend.refresh(scope)?;
+            Ok(WireResult::Refresh { scope })
+        }
+        Request::Search { scope, query } => {
+            let request = SearchRequest { scope, query };
+            backend.search(&request).map(WireResult::Search)
+        }
+        Request::Activate { id } => backend.activate(&id).map(WireResult::Activation),
     }
-    let response = match serde_json::from_str::<Request>(line) {
-        Ok(request) => handle_request(backend, request),
-        Err(err) => Response::failure(BackendError::Internal {
-            message: format!("invalid request: {err}"),
-        }),
+}
+
+/// Handles a single request against the backend.
+pub fn handle_request(backend: &dyn Backend, request: Request) -> Response {
+    match dispatch_request(backend, request) {
+        Ok(result) => Response::success(result),
+        Err(error) => Response::failure(error),
+    }
+}
+
+fn encode_response(result: Result<WireResult, BackendError>, out: &mut Vec<u8>) -> bool {
+    out.clear();
+    let encoded = match result {
+        Ok(result) => serde_json::to_writer(
+            &mut *out,
+            &SuccessEnvelope {
+                ok: true,
+                result: &result,
+            },
+        ),
+        Err(error) => serde_json::to_writer(
+            &mut *out,
+            &ErrorEnvelope {
+                ok: false,
+                error: &error,
+            },
+        ),
     };
-    Some(response)
+    if encoded.is_err() {
+        return false;
+    }
+    out.push(b'\n');
+    true
 }
 
 /// Serves a single connection: one JSON request per line.
@@ -120,21 +177,32 @@ pub fn serve_connection(backend: Arc<dyn Backend>, stream: UnixStream) {
     let Ok(reader_stream) = stream.try_clone() else {
         return;
     };
-    let reader = BufReader::new(reader_stream);
+    let mut reader = BufReader::new(reader_stream);
     let mut writer = stream;
+    let mut line = String::new();
+    let mut out = Vec::with_capacity(256);
 
-    for line in reader.lines() {
-        let Ok(line) = line else {
-            break;
-        };
-        let Some(response) = handle_line(backend.as_ref(), &line) else {
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
             continue;
+        }
+        let result = match serde_json::from_str::<Request>(trimmed) {
+            Ok(request) => dispatch_request(backend.as_ref(), request),
+            Err(err) => Err(BackendError::Internal {
+                message: format!("invalid request: {err}"),
+            }),
         };
-        let Ok(mut encoded) = serde_json::to_vec(&response) else {
+        if !encode_response(result, &mut out) {
             break;
-        };
-        encoded.push(b'\n');
-        if writer.write_all(&encoded).is_err() || writer.flush().is_err() {
+        }
+        if writer.write_all(&out).is_err() || writer.flush().is_err() {
             break;
         }
     }
@@ -143,15 +211,67 @@ pub fn serve_connection(backend: Arc<dyn Backend>, stream: UnixStream) {
 /// Accepts connections until `shutdown` becomes `true`.
 ///
 /// Each connection is served on a separate thread. The listening socket is put
-/// into non-blocking mode so the shutdown flag is observed without a separate
-/// thread.
+/// into non-blocking mode and polled, so an idle daemon does not busy-loop.
 pub fn serve_listener(
     listener: UnixListener,
     backend: Arc<dyn Backend>,
     shutdown: Arc<AtomicBool>,
 ) -> io::Result<()> {
+    serve_listener_loop(listener, backend, shutdown, None)
+}
+
+/// Like [`serve_listener`], but also stops immediately when `wake_fd` becomes
+/// readable (for example, a signal self-pipe), without any polling timeout.
+pub fn serve_listener_with_wakeup(
+    listener: UnixListener,
+    backend: Arc<dyn Backend>,
+    shutdown: Arc<AtomicBool>,
+    wake_fd: RawFd,
+) -> io::Result<()> {
+    serve_listener_loop(listener, backend, shutdown, Some(wake_fd))
+}
+
+fn serve_listener_loop(
+    listener: UnixListener,
+    backend: Arc<dyn Backend>,
+    shutdown: Arc<AtomicBool>,
+    wake_fd: Option<RawFd>,
+) -> io::Result<()> {
     listener.set_nonblocking(true)?;
+    let listener_fd = listener.as_raw_fd();
     while !shutdown.load(Ordering::Relaxed) {
+        let mut fds = [
+            libc::pollfd {
+                fd: listener_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake_fd.unwrap_or(-1),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let nfds = if wake_fd.is_some() { 2 } else { 1 };
+        let timeout = if wake_fd.is_some() { -1 } else { 100 };
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout) };
+        if ready < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if ready == 0 {
+            continue;
+        }
+        if wake_fd.is_some() && fds[1].revents != 0 {
+            shutdown.store(true, Ordering::Relaxed);
+            break;
+        }
+        if fds[0].revents == 0 {
+            continue;
+        }
         match listener.accept() {
             Ok((stream, _)) => {
                 if let Err(err) = stream.set_nonblocking(false) {
@@ -159,11 +279,14 @@ pub fn serve_listener(
                     continue;
                 }
                 let backend = Arc::clone(&backend);
-                thread::spawn(move || serve_connection(backend, stream));
+                let spawned = thread::Builder::new()
+                    .stack_size(256 * 1024)
+                    .spawn(move || serve_connection(backend, stream));
+                if let Err(err) = spawned {
+                    eprintln!("trish-backendd: failed to spawn connection thread: {err}");
+                }
             }
-            Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(20));
-            }
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {}
             Err(err) if err.kind() == ErrorKind::Interrupted => {}
             Err(err) => return Err(err),
         }
@@ -257,6 +380,7 @@ pub fn cleanup_socket(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::io::{BufReader, Write};
     use std::sync::atomic::AtomicBool;
     use std::time::{SystemTime, UNIX_EPOCH};

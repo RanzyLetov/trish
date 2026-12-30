@@ -1,9 +1,10 @@
 //! Clipboard history through `stash` and writes back through `wl-copy`.
 
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use trish_api::ClipboardKind;
 use trish_backend::system::{Clipboard, ClipboardContent, ClipboardRecord, SystemError};
@@ -75,7 +76,26 @@ impl StashClipboard {
         // wl-copy forks a background process to own the clipboard. Do not keep
         // stderr on a pipe, otherwise the child may prevent seeing EOF after
         // the parent exits.
-        let mut child = Command::new(&self.wl_copy_bin)
+        let mut child = self.spawn_wl_copy(args)?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(input);
+        }
+        self.wait_wl_copy(child)
+    }
+
+    fn write_file_stdin(&self, args: &[&str], path: &Path) -> Result<(), SystemError> {
+        let mut file = fs::File::open(path).map_err(|err| {
+            SystemError::new(format!("failed to open image {}: {err}", path.display()))
+        })?;
+        let mut child = self.spawn_wl_copy(args)?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = io::copy(&mut file, &mut stdin);
+        }
+        self.wait_wl_copy(child)
+    }
+
+    fn spawn_wl_copy(&self, args: &[&str]) -> Result<std::process::Child, SystemError> {
+        Command::new(&self.wl_copy_bin)
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -86,10 +106,10 @@ impl StashClipboard {
                     "failed to run {}: {err}",
                     self.wl_copy_bin.display()
                 ))
-            })?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(input);
-        }
+            })
+    }
+
+    fn wait_wl_copy(&self, mut child: std::process::Child) -> Result<(), SystemError> {
         let status = child.wait().map_err(|err| {
             SystemError::new(format!(
                 "failed to wait for {}: {err}",
@@ -118,16 +138,54 @@ impl Clipboard for StashClipboard {
         if is_textual {
             return Ok(records);
         }
-        for record in &mut records {
+        let mut pending = Vec::new();
+        for (index, record) in records.iter_mut().enumerate() {
             let preview_path = Path::new(&record.preview);
             if preview_path.is_file() {
                 record.image = Some(preview_path.to_path_buf());
                 continue;
             }
-            if (record.preview.contains('…') || record.preview.ends_with("..."))
-                && let Ok(Some(path)) = self.resolve_image_path(&record.id)
-            {
-                record.image = Some(path);
+            if record.preview.contains('…') || record.preview.ends_with("...") {
+                pending.push(index);
+            }
+        }
+        if pending.len() == 1 {
+            let index = pending[0];
+            if let Ok(Some(path)) = self.resolve_image_path(&records[index].id) {
+                records[index].image = Some(path);
+            }
+        } else if !pending.is_empty() {
+            let next = AtomicUsize::new(0);
+            let workers = pending.len().min(4);
+            let resolved: Vec<Vec<(usize, PathBuf)>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
+                        let next = &next;
+                        let pending = &pending;
+                        let records = &records;
+                        scope.spawn(move || {
+                            let mut found = Vec::new();
+                            loop {
+                                let position = next.fetch_add(1, Ordering::Relaxed);
+                                let Some(&index) = pending.get(position) else {
+                                    break;
+                                };
+                                if let Ok(Some(path)) = self.resolve_image_path(&records[index].id)
+                                {
+                                    found.push((index, path));
+                                }
+                            }
+                            found
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().unwrap_or_default())
+                    .collect()
+            });
+            for (index, path) in resolved.into_iter().flatten() {
+                records[index].image = Some(path);
             }
         }
         Ok(records)
@@ -180,13 +238,7 @@ impl Clipboard for StashClipboard {
                 if paths.len() == 1
                     && let Some(mime) = image_mime(&paths[0])
                 {
-                    let bytes = fs::read(&paths[0]).map_err(|err| {
-                        SystemError::new(format!(
-                            "failed to read image {}: {err}",
-                            paths[0].display()
-                        ))
-                    })?;
-                    return self.write_stdin(&["--type", mime], &bytes);
+                    return self.write_file_stdin(&["--type", mime], &paths[0]);
                 }
                 let mut uri_list = String::new();
                 for path in paths {
@@ -222,7 +274,7 @@ fn parse_list_output(output: &str, kind: ClipboardKind) -> Vec<ClipboardRecord> 
         let Some((id, preview)) = line.split_once('\t') else {
             continue;
         };
-        if id.is_empty() || !id.chars().all(|ch| ch.is_ascii_digit()) {
+        if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
             continue;
         }
         records.push(ClipboardRecord {
@@ -237,8 +289,7 @@ fn parse_list_output(output: &str, kind: ClipboardKind) -> Vec<ClipboardRecord> 
 
 fn parse_entry_output<'a>(output: &'a str, id: &str) -> Option<&'a str> {
     let line = output.strip_suffix('\n').unwrap_or(output);
-    let prefix = format!("{id}::");
-    line.strip_prefix(&prefix)
+    line.strip_prefix(id)?.strip_prefix("::")
 }
 
 fn image_mime(path: &Path) -> Option<&'static str> {
@@ -254,14 +305,16 @@ fn image_mime(path: &Path) -> Option<&'static str> {
 }
 
 fn percent_encode_path(path: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(path.len() + 8);
-    for byte in path.as_bytes() {
-        let keep =
-            byte.is_ascii_alphanumeric() || matches!(*byte, b'/' | b'-' | b'_' | b'.' | b'~');
+    for &byte in path.as_bytes() {
+        let keep = byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~');
         if keep {
-            out.push(*byte as char);
+            out.push(byte as char);
         } else {
-            out.push_str(&format!("%{byte:02X}"));
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
         }
     }
     out
