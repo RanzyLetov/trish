@@ -1,4 +1,4 @@
-//! Реализация бекенда поверх внедрённых системных портов.
+//! Backend implementation on top of injected system ports.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -13,7 +13,7 @@ use trish_api::{
 use crate::search;
 use crate::system::{AppRecord, ClipboardRecord, SystemPorts};
 
-/// Бекенд лаунчера с ленивой загрузкой и кэшированием каталогов.
+/// Launcher backend with lazy loading and catalog caching.
 pub struct DefaultBackend {
     ports: SystemPorts,
     state: RwLock<Inner>,
@@ -57,7 +57,7 @@ const CLIPBOARD_KINDS: [ClipboardKind; 3] = [
 ];
 
 impl DefaultBackend {
-    /// Создаёт бекенд с заданным набором системных реализаций.
+    /// Creates a backend with the given set of system implementations.
     pub fn new(ports: SystemPorts) -> Self {
         Self {
             ports,
@@ -70,19 +70,19 @@ impl DefaultBackend {
 
     fn read_state(&self) -> Result<RwLockReadGuard<'_, Inner>, BackendError> {
         self.state.read().map_err(|_| BackendError::Internal {
-            message: "состояние бекенда повреждено".to_string(),
+            message: "backend state is poisoned".to_string(),
         })
     }
 
     fn write_state(&self) -> Result<RwLockWriteGuard<'_, Inner>, BackendError> {
         self.state.write().map_err(|_| BackendError::Internal {
-            message: "состояние бекенда повреждено".to_string(),
+            message: "backend state is poisoned".to_string(),
         })
     }
 
     fn lock_apps_load(&self) -> Result<MutexGuard<'_, ()>, BackendError> {
         self.apps_load.lock().map_err(|_| BackendError::Internal {
-            message: "блокировка загрузки приложений повреждена".to_string(),
+            message: "application load lock is poisoned".to_string(),
         })
     }
 
@@ -90,7 +90,7 @@ impl DefaultBackend {
         self.clipboard_load
             .lock()
             .map_err(|_| BackendError::Internal {
-                message: "блокировка загрузки буфера обмена повреждена".to_string(),
+                message: "clipboard load lock is poisoned".to_string(),
             })
     }
 
@@ -107,9 +107,9 @@ impl DefaultBackend {
     }
 
     fn load_clipboard(&self) -> Result<ClipboardSnapshot, BackendError> {
-        // Разные виды истории читаются независимо, поэтому запускаем
-        // внешние вызовы параллельно и склеиваем результаты в исходном
-        // порядке видов — это сохраняет приоритет при одинаковых id.
+        // Different history kinds are read independently, so external calls
+        // run in parallel and the results are concatenated in the original kind
+        // order — this preserves priority for identical ids.
         let results = std::thread::scope(|scope| {
             let clipboard = &self.ports.clipboard;
             let handles: Vec<_> = CLIPBOARD_KINDS
@@ -138,7 +138,7 @@ impl DefaultBackend {
                 Err(_) => {
                     return Err(BackendError::SourceUnavailable {
                         source: DataSource::Clipboard,
-                        message: format!("сбой чтения истории буфера обмена ({kind:?})"),
+                        message: format!("failed to read clipboard history ({kind:?})"),
                     });
                 }
             }
@@ -317,7 +317,7 @@ impl Backend for DefaultBackend {
                 .launch(&record)
                 .map_err(|err| BackendError::ActivationFailed {
                     item: id.clone(),
-                    message: format!("не удалось запустить «{title}»: {err}"),
+                    message: format!("failed to launch \"{title}\": {err}"),
                 })?;
             return Ok(Activation {
                 item: id.clone(),
@@ -342,12 +342,12 @@ impl Backend for DefaultBackend {
                 .content(&record.id, record.kind)
                 .map_err(|err| BackendError::ActivationFailed {
                     item: id.clone(),
-                    message: format!("не удалось прочитать запись буфера обмена: {err}"),
+                    message: format!("failed to read clipboard entry: {err}"),
                 })?;
             let Some(content) = content else {
                 return Err(BackendError::ActivationFailed {
                     item: id.clone(),
-                    message: "запись не найдена в истории буфера обмена".to_string(),
+                    message: "entry not found in clipboard history".to_string(),
                 });
             };
             self.ports
@@ -355,7 +355,7 @@ impl Backend for DefaultBackend {
                 .write(&content)
                 .map_err(|err| BackendError::ActivationFailed {
                     item: id.clone(),
-                    message: format!("не удалось скопировать в буфер обмена: {err}"),
+                    message: format!("failed to copy to clipboard: {err}"),
                 })?;
             return Ok(Activation {
                 item: id.clone(),
@@ -404,8 +404,8 @@ fn merge_history(records: Vec<ClipboardRecord>) -> Vec<ClipboardRecord> {
         .into_iter()
         .map(|record| (record.id.parse::<u64>().unwrap_or(0), record))
         .collect();
-    // Сортировка стабильная: при равных числовых id сохраняется исходный
-    // порядок (сначала записи из более приоритетного вида истории).
+    // The sort is stable: equal numeric ids preserve the original order
+    // (entries from the higher-priority history kind come first).
     keyed.sort_by_key(|record| std::cmp::Reverse(record.0));
     let mut seen = HashSet::with_capacity(keyed.len());
     keyed
@@ -433,7 +433,7 @@ mod tests {
             record("9", ClipboardKind::Text, "/tmp/a.txt"),
             record("10", ClipboardKind::Files, "/tmp/a.txt"),
             record("8", ClipboardKind::Images, "/tmp/a.png"),
-            record("10", ClipboardKind::Text, "дубль"),
+            record("10", ClipboardKind::Text, "duplicate"),
         ]);
         assert_eq!(
             entries

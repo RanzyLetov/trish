@@ -1,0 +1,345 @@
+//! Clipboard history through `stash` and writes back through `wl-copy`.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use trish_api::ClipboardKind;
+use trish_backend::system::{Clipboard, ClipboardContent, ClipboardRecord, SystemError};
+
+/// Wayland clipboard adapter: reads history from `stash` and writes through
+/// `wl-copy`.
+#[derive(Debug, Clone)]
+pub struct StashClipboard {
+    stash_bin: PathBuf,
+    wl_copy_bin: PathBuf,
+}
+
+impl Default for StashClipboard {
+    fn default() -> Self {
+        Self {
+            stash_bin: PathBuf::from("stash"),
+            wl_copy_bin: PathBuf::from("wl-copy"),
+        }
+    }
+}
+
+impl StashClipboard {
+    /// Creates an adapter with the given paths to `stash` and `wl-copy`.
+    pub fn new(stash_bin: impl Into<PathBuf>, wl_copy_bin: impl Into<PathBuf>) -> Self {
+        Self {
+            stash_bin: stash_bin.into(),
+            wl_copy_bin: wl_copy_bin.into(),
+        }
+    }
+
+    fn run_stash(&self, args: &[&str]) -> Result<String, SystemError> {
+        let output = Command::new(&self.stash_bin)
+            .args(args)
+            .output()
+            .map_err(|err| {
+                SystemError::new(format!("failed to run {}: {err}", self.stash_bin.display()))
+            })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let message = stderr.trim();
+            return Err(SystemError::new(format!(
+                "{} exited with an error ({}): {}",
+                self.stash_bin.display(),
+                output.status,
+                if message.is_empty() {
+                    "no details"
+                } else {
+                    message
+                }
+            )));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    fn resolve_image_path(&self, id: &str) -> Result<Option<PathBuf>, SystemError> {
+        let output = self.run_stash(&["--get-id", id])?;
+        let Some(content) = parse_entry_output(&output, id) else {
+            return Ok(None);
+        };
+        let line = content.lines().next().unwrap_or("").trim_end_matches('\r');
+        if line.is_empty() {
+            return Ok(None);
+        }
+        let path = PathBuf::from(line);
+        Ok(path.is_file().then_some(path))
+    }
+
+    fn write_stdin(&self, args: &[&str], input: &[u8]) -> Result<(), SystemError> {
+        // wl-copy forks a background process to own the clipboard. Do not keep
+        // stderr on a pipe, otherwise the child may prevent seeing EOF after
+        // the parent exits.
+        let mut child = Command::new(&self.wl_copy_bin)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| {
+                SystemError::new(format!(
+                    "failed to run {}: {err}",
+                    self.wl_copy_bin.display()
+                ))
+            })?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(input);
+        }
+        let status = child.wait().map_err(|err| {
+            SystemError::new(format!(
+                "failed to wait for {}: {err}",
+                self.wl_copy_bin.display()
+            ))
+        })?;
+        if !status.success() {
+            return Err(SystemError::new(format!(
+                "{} exited with an error ({status})",
+                self.wl_copy_bin.display()
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl Clipboard for StashClipboard {
+    fn list(&self, kind: ClipboardKind) -> Result<Vec<ClipboardRecord>, SystemError> {
+        let (kind_arg, is_textual) = match kind {
+            ClipboardKind::Text => ("text", true),
+            ClipboardKind::Files => ("files", true),
+            ClipboardKind::Images => ("images", false),
+        };
+        let output = self.run_stash(&["--list", "--kind", kind_arg])?;
+        let mut records = parse_list_output(&output, kind);
+        if is_textual {
+            return Ok(records);
+        }
+        for record in &mut records {
+            let preview_path = Path::new(&record.preview);
+            if preview_path.is_file() {
+                record.image = Some(preview_path.to_path_buf());
+                continue;
+            }
+            if (record.preview.contains('…') || record.preview.ends_with("..."))
+                && let Ok(Some(path)) = self.resolve_image_path(&record.id)
+            {
+                record.image = Some(path);
+            }
+        }
+        Ok(records)
+    }
+
+    fn content(
+        &self,
+        id: &str,
+        kind: ClipboardKind,
+    ) -> Result<Option<ClipboardContent>, SystemError> {
+        if id.is_empty() || !id.chars().all(|ch| ch.is_ascii_digit()) {
+            return Ok(None);
+        }
+        let output = self.run_stash(&["--get-id", id])?;
+        let Some(content) = parse_entry_output(&output, id) else {
+            return Ok(None);
+        };
+        match kind {
+            ClipboardKind::Text => Ok(Some(ClipboardContent::Text(content.to_string()))),
+            ClipboardKind::Files => {
+                let paths: Vec<PathBuf> = content
+                    .lines()
+                    .map(|line| line.trim_end_matches('\r'))
+                    .filter(|line| !line.is_empty())
+                    .map(PathBuf::from)
+                    .collect();
+                Ok(Some(ClipboardContent::Files(paths)))
+            }
+            ClipboardKind::Images => {
+                let line = content.lines().next().unwrap_or("").trim();
+                if line.is_empty() {
+                    return Ok(None);
+                }
+                let path = PathBuf::from(line);
+                if !path.is_file() {
+                    return Ok(None);
+                }
+                Ok(Some(ClipboardContent::Files(vec![path])))
+            }
+        }
+    }
+
+    fn write(&self, content: &ClipboardContent) -> Result<(), SystemError> {
+        match content {
+            ClipboardContent::Text(text) => self.write_stdin(&[], text.as_bytes()),
+            ClipboardContent::Files(paths) => {
+                if paths.is_empty() {
+                    return Err(SystemError::new("empty file list for the clipboard"));
+                }
+                if paths.len() == 1
+                    && let Some(mime) = image_mime(&paths[0])
+                {
+                    let bytes = fs::read(&paths[0]).map_err(|err| {
+                        SystemError::new(format!(
+                            "failed to read image {}: {err}",
+                            paths[0].display()
+                        ))
+                    })?;
+                    return self.write_stdin(&["--type", mime], &bytes);
+                }
+                let mut uri_list = String::new();
+                for path in paths {
+                    let absolute = if path.is_absolute() {
+                        path.clone()
+                    } else {
+                        std::env::current_dir()
+                            .map_err(|err| {
+                                SystemError::new(format!(
+                                    "failed to get the current directory: {err}"
+                                ))
+                            })?
+                            .join(path)
+                    };
+                    let encoded = percent_encode_path(&absolute.to_string_lossy());
+                    uri_list.push_str("file://");
+                    uri_list.push_str(&encoded);
+                    uri_list.push_str("\r\n");
+                }
+                self.write_stdin(&["--type", "text/uri-list"], uri_list.as_bytes())
+            }
+        }
+    }
+}
+
+fn parse_list_output(output: &str, kind: ClipboardKind) -> Vec<ClipboardRecord> {
+    let mut records = Vec::new();
+    for line in output.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let Some((id, preview)) = line.split_once('\t') else {
+            continue;
+        };
+        if id.is_empty() || !id.chars().all(|ch| ch.is_ascii_digit()) {
+            continue;
+        }
+        records.push(ClipboardRecord {
+            id: id.to_string(),
+            kind,
+            preview: preview.to_string(),
+            image: None,
+        });
+    }
+    records
+}
+
+fn parse_entry_output<'a>(output: &'a str, id: &str) -> Option<&'a str> {
+    let line = output.strip_suffix('\n').unwrap_or(output);
+    let prefix = format!("{id}::");
+    line.strip_prefix(&prefix)
+}
+
+fn image_mime(path: &Path) -> Option<&'static str> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    match extension.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+fn percent_encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len() + 8);
+    for byte in path.as_bytes() {
+        let keep =
+            byte.is_ascii_alphanumeric() || matches!(*byte, b'/' | b'-' | b'_' | b'.' | b'~');
+        if keep {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "trish-clipboard-{name}-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn parses_stash_list_and_entry_outputs() {
+        let records = parse_list_output(
+            "115\tgit@github.com:RanzyLetov/trish.git\n114\tsecond entry\nbad\tline\n",
+            ClipboardKind::Text,
+        );
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].id, "115");
+        assert_eq!(records[0].preview, "git@github.com:RanzyLetov/trish.git");
+        assert_eq!(records[1].id, "114");
+
+        assert_eq!(parse_entry_output("7::hello\n", "7"), Some("hello"));
+        assert_eq!(parse_entry_output("7::\n", "7"), Some(""));
+        assert_eq!(parse_entry_output("Entry id=7 not found\n", "7"), None);
+    }
+
+    #[test]
+    fn reads_history_from_stash_binary() {
+        let base = temp_dir("stash");
+        fs::create_dir_all(&base).unwrap();
+        let script = base.join("stash");
+        fs::write(
+            &script,
+            "#!/bin/sh\ncase \"$1\" in\n  --list) printf '7\\tfirst\\n5\\tsecond\\n' ;;\n  --get-id) if [ \"$2\" = 7 ]; then printf '7::hello\\n'; fi ;;\n  *) exit 2 ;;\nesac\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let clipboard = StashClipboard::new(&script, "/bin/true");
+        let records = clipboard.list(ClipboardKind::Text).unwrap();
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| (record.id.as_str(), record.preview.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("7", "first"), ("5", "second")]
+        );
+        assert_eq!(
+            clipboard.content("7", ClipboardKind::Text).unwrap(),
+            Some(ClipboardContent::Text("hello".to_string()))
+        );
+        assert_eq!(clipboard.content("99", ClipboardKind::Text).unwrap(), None);
+        assert_eq!(
+            clipboard.content("../bad", ClipboardKind::Text).unwrap(),
+            None
+        );
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn encodes_file_uris_and_detects_image_mime() {
+        assert_eq!(
+            percent_encode_path("/tmp/my file#1.png"),
+            "/tmp/my%20file%231.png"
+        );
+        assert_eq!(image_mime(Path::new("/tmp/a.png")), Some("image/png"));
+        assert_eq!(image_mime(Path::new("/tmp/a.txt")), None);
+    }
+}

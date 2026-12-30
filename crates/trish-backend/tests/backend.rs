@@ -171,7 +171,7 @@ fn searches_ranks_and_resolves_app_icons() {
         .iter()
         .map(|item| match &item.data {
             ItemData::Application(app) => app.title.as_str(),
-            other => panic!("ожидалось приложение, получено {other:?}"),
+            other => panic!("expected an application, got {other:?}"),
         })
         .collect();
     assert_eq!(titles, ["Foot", "Fuzzel"]);
@@ -179,7 +179,7 @@ fn searches_ranks_and_resolves_app_icons() {
     let first = &response.items[0];
     assert_eq!(first.id, ItemId::new("app:/apps/foot"));
     let ItemData::Application(foot) = &first.data else {
-        panic!("ожидалось приложение");
+        panic!("expected an application");
     };
     assert_eq!(foot.subtitle.as_deref(), Some("foot"));
     assert_eq!(foot.icon.as_deref(), Some(Path::new("/icons/foot.png")));
@@ -268,13 +268,13 @@ fn clipboard_empty_states_and_refresh() {
         SearchStatus::Empty(EmptyReason::ClipboardEmpty)
     );
 
-    shared.lock().unwrap().clipboard_entries.push(clipboard(
-        "1",
-        ClipboardKind::Text,
-        "новый текст",
-    ));
+    shared
+        .lock()
+        .unwrap()
+        .clipboard_entries
+        .push(clipboard("1", ClipboardKind::Text, "new text"));
 
-    // До refresh бекенд использует закэшированный пустой снимок.
+    // Before refresh the backend uses the cached empty snapshot.
     assert_eq!(
         search(&backend, SearchScope::ClipboardHistory, "").status,
         SearchStatus::Empty(EmptyReason::ClipboardEmpty)
@@ -292,7 +292,7 @@ fn failed_refresh_keeps_previous_snapshot() {
     {
         let mut shared = shared.lock().unwrap();
         shared.apps = vec![app("Stable", "stable", "/apps/stable")];
-        shared.clipboard_entries = vec![clipboard("1", ClipboardKind::Text, "старый текст")];
+        shared.clipboard_entries = vec![clipboard("1", ClipboardKind::Text, "old text")];
     }
     let backend = system.backend();
     assert_eq!(
@@ -308,8 +308,8 @@ fn failed_refresh_keeps_previous_snapshot() {
 
     {
         let mut shared = shared.lock().unwrap();
-        shared.app_error = Some("каталог временно недоступен".to_string());
-        shared.clipboard_error = Some("история временно недоступна".to_string());
+        shared.app_error = Some("catalog is temporarily unavailable".to_string());
+        shared.clipboard_error = Some("history is temporarily unavailable".to_string());
     }
     assert!(backend.refresh(SearchScope::Applications).is_err());
     assert!(backend.refresh(SearchScope::ClipboardHistory).is_err());
@@ -317,7 +317,7 @@ fn failed_refresh_keeps_previous_snapshot() {
     let apps = search(&backend, SearchScope::Applications, "");
     assert_eq!(apps.items.len(), 1);
     let ItemData::Application(entry) = &apps.items[0].data else {
-        panic!("ожидалось приложение");
+        panic!("expected an application");
     };
     assert_eq!(entry.title, "Stable");
     let history = search(&backend, SearchScope::ClipboardHistory, "");
@@ -338,7 +338,7 @@ fn clipboard_items_pass_through_adapter_image_preview() {
     let response = search(&backend, SearchScope::ClipboardHistory, "");
 
     let ItemData::Clipboard(item) = &response.items[0].data else {
-        panic!("ожидалась запись буфера");
+        panic!("expected a clipboard entry");
     };
     assert_eq!(item.kind, ClipboardKind::Files);
     assert_eq!(item.preview, "/tmp/cat.PNG");
@@ -352,12 +352,12 @@ fn activates_applications_and_clipboard_entries() {
         let mut shared = shared.lock().unwrap();
         shared.apps = vec![app("Demo", "demo --flag", "/apps/demo")];
         shared.clipboard_entries = vec![
-            clipboard("2", ClipboardKind::Text, "текст"),
+            clipboard("2", ClipboardKind::Text, "text"),
             clipboard("3", ClipboardKind::Files, "/tmp/file.txt"),
         ];
         shared.clipboard_contents.insert(
             "2".to_string(),
-            ClipboardContent::Text("полный текст".to_string()),
+            ClipboardContent::Text("full text".to_string()),
         );
         shared.clipboard_contents.insert(
             "3".to_string(),
@@ -406,7 +406,7 @@ fn activates_applications_and_clipboard_entries() {
     assert_eq!(
         shared.lock().unwrap().written,
         [
-            ClipboardContent::Text("полный текст".to_string()),
+            ClipboardContent::Text("full text".to_string()),
             ClipboardContent::Files(vec![PathBuf::from("/tmp/file.txt")]),
         ]
     );
@@ -427,8 +427,8 @@ fn reports_source_and_activation_errors_explicitly() {
     let (system, shared) = FakeSystem::new();
     {
         let mut shared = shared.lock().unwrap();
-        shared.app_error = Some("нет каталога".to_string());
-        shared.clipboard_error = Some("история недоступна".to_string());
+        shared.app_error = Some("no catalog".to_string());
+        shared.clipboard_error = Some("history unavailable".to_string());
     }
     let backend = system.backend();
 
@@ -466,18 +466,18 @@ fn reports_source_and_activation_errors_explicitly() {
         shared.apps.push(app("Demo", "demo", "/apps/demo"));
     }
     let apps = search(&backend, SearchScope::Applications, "");
-    shared.lock().unwrap().launch_error = Some("процесс не запустился".to_string());
+    shared.lock().unwrap().launch_error = Some("process failed to start".to_string());
     let error = backend.activate(&apps.items[0].id).unwrap_err();
     assert!(matches!(error, BackendError::ActivationFailed { .. }));
 
     let (system, shared) = FakeSystem::new();
     {
         let mut shared = shared.lock().unwrap();
-        shared.clipboard_entries = vec![clipboard("1", ClipboardKind::Text, "текст")];
+        shared.clipboard_entries = vec![clipboard("1", ClipboardKind::Text, "text")];
         shared
             .clipboard_contents
-            .insert("1".to_string(), ClipboardContent::Text("текст".to_string()));
-        shared.write_error = Some("буфер недоступен".to_string());
+            .insert("1".to_string(), ClipboardContent::Text("text".to_string()));
+        shared.write_error = Some("clipboard unavailable".to_string());
     }
     let backend = system.backend();
     let history = search(&backend, SearchScope::ClipboardHistory, "");

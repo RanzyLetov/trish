@@ -1,10 +1,9 @@
-//! Поиск и ранжирование приложений.
+//! Application search and ranking.
 
-/// Ранжирует записи по заранее нормализованному (нижний регистр) ключу.
+/// Ranks entries by a pre-normalized (lowercase) key.
 ///
-/// Точные совпадения идут раньше префиксов, префиксы — раньше совпадений
-/// на границе слова, остальные вхождения — последними. При равном ранге
-/// сохраняется исходный порядок записей.
+/// Exact matches come before prefixes, prefixes before word-boundary matches,
+/// and other occurrences last. Equal ranks preserve the original entry order.
 pub(crate) fn rank<'a, T>(
     entries: &'a [T],
     query_lc: &str,

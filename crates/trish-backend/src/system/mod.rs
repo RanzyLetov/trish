@@ -1,8 +1,8 @@
-//! Порты системной совместимости.
+//! System integration ports.
 //!
-//! Ядро бекенда работает только с этими типами и трейтами. Конкретная ОС
-//! подключается через [`SystemPorts`]; для другой среды достаточно заменить
-//! реализации портов, не меняя поиск, выдачу и интерфейс.
+//! The backend core works only with these types and traits. A specific OS is
+//! connected through [`SystemPorts`]; for another environment, it is enough to
+//! replace the port implementations without changing search, results, or UI.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -10,14 +10,14 @@ use std::sync::Arc;
 
 use trish_api::ClipboardKind;
 
-/// Ошибка системного адаптера.
+/// System adapter error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemError {
     message: String,
 }
 
 impl SystemError {
-    /// Создаёт ошибку с понятным описанием.
+    /// Creates an error with a clear description.
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
@@ -33,97 +33,97 @@ impl fmt::Display for SystemError {
 
 impl std::error::Error for SystemError {}
 
-/// Запись приложения, полученная от системного каталога.
+/// Application record received from the system catalog.
 ///
-/// Поля не привязаны к формату конкретной ОС: один адаптер может вернуть
-/// путь к файлу запуска, другой — идентификатор бандла.
+/// The fields are not tied to a specific OS format: one adapter may return an
+/// executable path, another a bundle identifier.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppRecord {
-    /// Стабильный в пределах системы идентификатор приложения.
+    /// Application identifier stable within the system.
     pub id: String,
-    /// Отображаемое имя приложения.
+    /// Display name of the application.
     pub name: String,
-    /// Короткая подпись для интерфейса (имя команды, bundle id и т. п.).
+    /// Short subtitle for the interface (command name, bundle id, etc.).
     pub subtitle: Option<String>,
-    /// Команда запуска, которую интерпретирует только `AppLauncher`.
+    /// Launch command interpreted only by `AppLauncher`.
     pub command: Vec<String>,
-    /// Ссылка на иконку для `IconResolver`.
+    /// Icon reference for `IconResolver`.
     pub icon: Option<String>,
-    /// Запасная ссылка на иконку, если основная не найдена.
+    /// Fallback icon reference if the primary one is not found.
     pub icon_fallback: Option<String>,
 }
 
-/// Запись истории буфера обмена, полученная от системного источника.
+/// Clipboard history record received from the system source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClipboardRecord {
-    /// Идентификатор записи во внешнем хранилище.
+    /// Record identifier in the external storage.
     pub id: String,
-    /// Тип записи.
+    /// Record kind.
     pub kind: ClipboardKind,
-    /// Однострочный предпросмотр содержимого.
+    /// Single-line content preview.
     pub preview: String,
-    /// Проверенный адаптером путь к существующей картинке для превью.
+    /// Adapter-verified path to an existing preview image.
     pub image: Option<PathBuf>,
 }
 
-/// Содержимое записи буфера обмена в нейтральном к ОС виде.
+/// Clipboard entry content in an OS-neutral form.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClipboardContent {
-    /// Обычный текст.
+    /// Plain text.
     Text(String),
-    /// Список путей к файлам или изображениям.
+    /// List of file or image paths.
     Files(Vec<PathBuf>),
 }
 
-/// Источник списка приложений.
+/// Application list source.
 pub trait AppCatalog: Send + Sync {
-    /// Возвращает обнаруженные приложения.
+    /// Returns the discovered applications.
     fn list_apps(&self) -> Result<Vec<AppRecord>, SystemError>;
 }
 
-/// Поиск файла иконки приложения.
+/// Application icon file lookup.
 pub trait IconResolver: Send + Sync {
-    /// Возвращает путь к существующему файлу иконки, если он найден.
+    /// Returns the path to an existing icon file, if found.
     fn resolve(&self, app: &AppRecord) -> Option<PathBuf>;
 }
 
-/// Запуск приложения.
+/// Application launcher.
 pub trait AppLauncher: Send + Sync {
-    /// Запускает приложение в фоне.
+    /// Launches the application in the background.
     fn launch(&self, app: &AppRecord) -> Result<(), SystemError>;
 }
 
-/// История буфера обмена.
+/// Clipboard history.
 pub trait Clipboard: Send + Sync {
-    /// Возвращает записи указанного типа.
+    /// Returns entries of the given kind.
     fn list(&self, kind: ClipboardKind) -> Result<Vec<ClipboardRecord>, SystemError>;
 
-    /// Возвращает полное содержимое записи или `None`, если её уже нет.
+    /// Returns the full content of an entry, or `None` if it no longer exists.
     fn content(
         &self,
         id: &str,
         kind: ClipboardKind,
     ) -> Result<Option<ClipboardContent>, SystemError>;
 
-    /// Записывает структурированное содержимое обратно в буфер обмена.
+    /// Writes structured content back to the clipboard.
     fn write(&self, content: &ClipboardContent) -> Result<(), SystemError>;
 }
 
-/// Набор системных реализаций, который внедряется в бекенд.
+/// Set of system implementations injected into the backend.
 #[derive(Clone)]
 pub struct SystemPorts {
-    /// Каталог приложений.
+    /// Application catalog.
     pub apps: Arc<dyn AppCatalog>,
-    /// Поиск иконок.
+    /// Icon lookup.
     pub icons: Arc<dyn IconResolver>,
-    /// Запуск приложений.
+    /// Application launcher.
     pub launcher: Arc<dyn AppLauncher>,
-    /// История буфера обмена.
+    /// Clipboard history.
     pub clipboard: Arc<dyn Clipboard>,
 }
 
 impl SystemPorts {
-    /// Собирает набор системных портов.
+    /// Assembles the set of system ports.
     pub fn new(
         apps: Arc<dyn AppCatalog>,
         icons: Arc<dyn IconResolver>,

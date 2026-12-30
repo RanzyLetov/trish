@@ -1,28 +1,28 @@
-//! Публичный контракт между интерфейсом и бекендом Trish.
+//! Public contract between the Trish interface and backend.
 //!
-//! Типы не зависят от GPUI, Wayland и конкретных системных CLI. Их можно
-//! передавать как внутри процесса, так и через будущий IPC-транспорт.
+//! The types do not depend on GPUI, Wayland, or specific system CLIs. They can
+//! be used both in-process and over a future IPC transport.
 
 use std::fmt;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-/// Непрозрачный идентификатор результата поиска.
+/// Opaque identifier of a search result.
 ///
-/// Интерфейс передаёт его обратно в [`Backend::activate`] и не разбирает
-/// внутреннее устройство идентификатора.
+/// The interface passes it back to [`Backend::activate`] without inspecting
+/// the internal structure of the identifier.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ItemId(String);
 
 impl ItemId {
-    /// Создаёт идентификатор из строкового представления.
+    /// Creates an identifier from its string representation.
     pub fn new(value: impl Into<String>) -> Self {
         Self(value.into())
     }
 
-    /// Возвращает строковое представление идентификатора.
+    /// Returns the string representation of the identifier.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -34,168 +34,168 @@ impl fmt::Display for ItemId {
     }
 }
 
-/// Область поиска.
+/// Search scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchScope {
-    /// Приложения из системного каталога.
+    /// Applications from the system catalog.
     #[default]
     Applications,
-    /// Вся история буфера обмена: текст, файлы и изображения.
+    /// The full clipboard history: text, files, and images.
     ClipboardHistory,
 }
 
-/// Тип записи истории буфера обмена.
+/// Clipboard history entry kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClipboardKind {
-    /// Текстовые записи.
+    /// Text entries.
     Text,
-    /// Файлы и каталоги.
+    /// Files and directories.
     Files,
-    /// Изображения из буфера обмена.
+    /// Images from the clipboard.
     Images,
 }
 
-/// Запрос на поиск и фильтрацию.
+/// Search and filtering request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchRequest {
-    /// Область, в которой выполняется поиск.
+    /// Scope in which the search is performed.
     pub scope: SearchScope,
-    /// Строка запроса. Пустая строка возвращает все записи области.
+    /// Query string. An empty string returns all entries in the scope.
     pub query: String,
 }
 
-/// Состояние результата поиска.
+/// Search result status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchStatus {
-    /// В списке есть результаты.
+    /// The list contains results.
     Ready,
-    /// Результатов нет по одной из известных причин.
+    /// There are no results for one of the known reasons.
     Empty(EmptyReason),
 }
 
-/// Причина пустого результата.
+/// Reason for an empty result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EmptyReason {
-    /// В источнике есть данные, но запрос ничего не нашёл.
+    /// The source has data, but the query matched nothing.
     NoMatches,
-    /// История буфера обмена пуста.
+    /// The clipboard history is empty.
     ClipboardEmpty,
 }
 
-/// Полезная нагрузка результата-приложения.
+/// Application result payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplicationItem {
-    /// Отображаемое название приложения.
+    /// Display name of the application.
     pub title: String,
-    /// Короткая подпись от системного каталога: имя исполняемого файла,
-    /// идентификатор бандла и тому подобное.
+    /// Short subtitle from the system catalog: executable name, bundle
+    /// identifier, and the like.
     pub subtitle: Option<String>,
-    /// Проверенный путь к файлу иконки, если иконка найдена.
+    /// Verified icon file path, if an icon was found.
     pub icon: Option<PathBuf>,
 }
 
-/// Полезная нагрузка результата из истории буфера обмена.
+/// Clipboard history result payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipboardItem {
-    /// Тип записи.
+    /// Entry kind.
     pub kind: ClipboardKind,
-    /// Однострочный предпросмотр записи.
+    /// Single-line preview of the entry.
     pub preview: String,
-    /// Проверенный путь к существующей картинке для превью.
+    /// Verified path to an existing preview image.
     pub image: Option<PathBuf>,
 }
 
-/// Смысловые данные результата.
+/// Semantic result data.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ItemData {
-    /// Приложение.
+    /// Application.
     Application(ApplicationItem),
-    /// Запись истории буфера обмена.
+    /// Clipboard history entry.
     Clipboard(ClipboardItem),
 }
 
-/// Один элемент выдачи бекенда.
+/// A single item returned by the backend.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResultItem {
-    /// Идентификатор для активации результата.
+    /// Identifier used to activate the result.
     pub id: ItemId,
-    /// Смысловые данные для отображения.
+    /// Semantic data for display.
     pub data: ItemData,
 }
 
-/// Ответ на [`SearchRequest`].
+/// Response to a [`SearchRequest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchResponse {
-    /// Область, для которой построен ответ.
+    /// Scope for which the response was built.
     pub scope: SearchScope,
-    /// Запрос, для которого построен ответ.
+    /// Query for which the response was built.
     pub query: String,
-    /// Упорядоченный список результатов.
+    /// Ordered list of results.
     pub items: Vec<ResultItem>,
-    /// Состояние выдачи.
+    /// Result status.
     pub status: SearchStatus,
 }
 
-/// Результат активации элемента.
+/// Result of activating an item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Activation {
-    /// Активированный элемент.
+    /// Activated item.
     pub item: ItemId,
-    /// Что именно произошло.
+    /// What exactly happened.
     pub outcome: ActivationOutcome,
 }
 
-/// Выполненное действие активации.
+/// Activation action that was performed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActivationOutcome {
-    /// Приложение запущено.
+    /// The application was launched.
     ApplicationLaunched,
-    /// Запись скопирована обратно в буфер обмена.
+    /// The entry was copied back to the clipboard.
     CopiedToClipboard,
 }
 
-/// Источник системных данных, который не смог ответить.
+/// System data source that failed to respond.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DataSource {
-    /// Каталог приложений.
+    /// Application catalog.
     Applications,
-    /// История буфера обмена.
+    /// Clipboard history.
     Clipboard,
 }
 
-/// Типизированная ошибка бекенда.
+/// Typed backend error.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BackendError {
-    /// Системный источник недоступен или вернул ошибку.
+    /// The system source is unavailable or returned an error.
     SourceUnavailable {
-        /// Какой источник не ответил.
+        /// Which source failed to respond.
         source: DataSource,
-        /// Подробности от системного адаптера.
+        /// Details from the system adapter.
         message: String,
     },
-    /// Запрошенный элемент больше не существует.
+    /// The requested item no longer exists.
     NotFound {
-        /// Идентификатор отсутствующего элемента.
+        /// Identifier of the missing item.
         item: ItemId,
     },
-    /// Не удалось выполнить действие над элементом.
+    /// Failed to perform an action on the item.
     ActivationFailed {
-        /// Элемент, который активировали.
+        /// The item that was activated.
         item: ItemId,
-        /// Понятное описание ошибки.
+        /// Human-readable error description.
         message: String,
     },
-    /// Внутренняя ошибка бекенда.
+    /// Internal backend error.
     Internal {
-        /// Подробности внутренней ошибки.
+        /// Internal error details.
         message: String,
     },
 }
@@ -206,29 +206,29 @@ impl fmt::Display for BackendError {
             Self::SourceUnavailable {
                 source: DataSource::Applications,
                 message,
-            } => write!(f, "не удалось загрузить приложения: {message}"),
+            } => write!(f, "failed to load applications: {message}"),
             Self::SourceUnavailable {
                 source: DataSource::Clipboard,
                 message,
-            } => write!(f, "не удалось загрузить историю буфера обмена: {message}"),
-            Self::NotFound { item } => write!(f, "результат «{item}» больше недоступен"),
+            } => write!(f, "failed to load clipboard history: {message}"),
+            Self::NotFound { item } => write!(f, "result \"{item}\" is no longer available"),
             Self::ActivationFailed { message, .. } => f.write_str(message),
-            Self::Internal { message } => write!(f, "внутренняя ошибка: {message}"),
+            Self::Internal { message } => write!(f, "internal error: {message}"),
         }
     }
 }
 
 impl std::error::Error for BackendError {}
 
-/// Интерфейс бекенда, которым пользуется фронтенд.
+/// Backend interface used by the frontend.
 pub trait Backend: Send + Sync {
-    /// Принудительно перечитывает указанную область из системного источника.
+    /// Forcefully reloads the given scope from the system source.
     fn refresh(&self, scope: SearchScope) -> Result<(), BackendError>;
 
-    /// Выполняет поиск по уже загруженным данным, загружая их при первом обращении.
+    /// Searches the already loaded data, loading it on first access.
     fn search(&self, request: &SearchRequest) -> Result<SearchResponse, BackendError>;
 
-    /// Выполняет основное действие элемента: запуск приложения или копирование.
+    /// Performs the primary action for an item: launch an application or copy.
     fn activate(&self, id: &ItemId) -> Result<Activation, BackendError>;
 }
 
@@ -379,12 +379,12 @@ mod tests {
             (
                 BackendError::SourceUnavailable {
                     source: DataSource::Applications,
-                    message: "нет доступа".to_string(),
+                    message: "access denied".to_string(),
                 },
                 json!({
                     "kind": "source_unavailable",
                     "source": "applications",
-                    "message": "нет доступа"
+                    "message": "access denied"
                 }),
             ),
             (
@@ -399,21 +399,21 @@ mod tests {
             (
                 BackendError::ActivationFailed {
                     item: ItemId::new("app:demo"),
-                    message: "не запустилось".to_string(),
+                    message: "failed to start".to_string(),
                 },
                 json!({
                     "kind": "activation_failed",
                     "item": "app:demo",
-                    "message": "не запустилось"
+                    "message": "failed to start"
                 }),
             ),
             (
                 BackendError::Internal {
-                    message: "сбой".to_string(),
+                    message: "failure".to_string(),
                 },
                 json!({
                     "kind": "internal",
-                    "message": "сбой"
+                    "message": "failure"
                 }),
             ),
         ];

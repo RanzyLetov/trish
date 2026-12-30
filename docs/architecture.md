@@ -1,86 +1,90 @@
-# Архитектура ядра Trish
+# Trish Core Architecture
 
-Ядро состоит из двух Cargo-пакетов и не зависит ни от ОС, ни от UI, ни от
-конкретных системных CLI:
+The core consists of two Cargo packages and depends on neither an OS, nor a UI,
+nor specific system CLIs:
 
 ```text
 crates/
-├── trish-api/             # контракт: запросы, выдача, ошибки, трейт Backend
-└── trish-backend/         # ядро: поиск, кэши, активация, системные порты
+├── trish-api/             # contract: requests, results, errors, Backend trait
+└── trish-backend/         # core: search, caches, activation, system ports
 ```
 
-Зависимости направлены строго в одну сторону: `trish-backend` использует
-`trish-api`, а `trish-api` зависит только от `serde`. `serde_json` нужен
-только для проверки JSON-контракта в тестах.
+Dependencies point strictly in one direction: `trish-backend` uses `trish-api`,
+and `trish-api` depends only on `serde`. `serde_json` is only used to verify the
+JSON contract in tests.
 
-## Поток данных
+## Data flow
 
-1. Внешний системный адаптер реализует порты `trish_backend::system` и
-   собирает их в `SystemPorts`.
-2. `DefaultBackend::new(ports)` создаёт бекенд с ленивыми кэшами каталога
-   приложений и истории буфера обмена.
-3. Потребитель вызывает `Backend::search`/`Backend::refresh`. Бекенд при
-   первом обращении загружает нужный снимок через порты, кэширует его и
-   выполняет поиск, ранжирование и фильтрацию в памяти.
-4. При активации потребитель передаёт `ItemId` в `Backend::activate`. Бекенд
-   сам решает, запустить приложение через `AppLauncher` или скопировать запись
-   обратно в буфер через `Clipboard`.
-5. Ошибки источников не превращаются в пустой список: бекенд возвращает
-   `BackendError`, а потребитель показывает ошибку.
+1. An external system adapter implements the `trish_backend::system` ports and
+   assembles them into `SystemPorts`.
+2. `DefaultBackend::new(ports)` creates a backend with lazy caches for the
+   application catalog and clipboard history.
+3. The consumer calls `Backend::search`/`Backend::refresh`. On first access the
+   backend loads the required snapshot through the ports, caches it, and
+   performs search, ranking, and filtering in memory.
+4. On activation the consumer passes an `ItemId` to `Backend::activate`. The
+   backend decides whether to launch an application through `AppLauncher` or
+   copy an entry back to the clipboard through `Clipboard`.
+5. Source errors do not turn into an empty list: the backend returns a
+   `BackendError`, and the consumer displays the error.
 
-## Контракт `trish-api`
+## `trish-api` contract
 
-- `SearchRequest { scope, query }` и `SearchScope` (`Applications`,
+- `SearchRequest { scope, query }` and `SearchScope` (`Applications`,
   `ClipboardHistory`).
 - `SearchResponse { scope, query, items, status }`.
-- `SearchStatus::Empty` различает `NoMatches` и `ClipboardEmpty`.
-- `ResultItem { id, data }`, где `data` — `Application(ApplicationItem)` или
-  `Clipboard(ClipboardItem)`. `ApplicationItem` содержит `title`, необязательный
-  `subtitle` и путь `icon`; `ClipboardItem` — `kind`, `preview` и готовый
-  проверенный путь `image`.
-- `Activation` с итогом `ApplicationLaunched` или `CopiedToClipboard`.
-- `BackendError` с вариантами `SourceUnavailable`, `NotFound`,
-  `ActivationFailed`, `Internal`; все варианты с данными — struct-варианты,
-  поэтому ошибки корректно сериализуются в JSON.
+- `SearchStatus::Empty` distinguishes `NoMatches` and `ClipboardEmpty`.
+- `ResultItem { id, data }`, where `data` is `Application(ApplicationItem)` or
+  `Clipboard(ClipboardItem)`. `ApplicationItem` contains `title`, an optional
+  `subtitle`, and an `icon` path; `ClipboardItem` contains `kind`, `preview`,
+  and a ready, verified `image` path.
+- `Activation` with the outcome `ApplicationLaunched` or `CopiedToClipboard`.
+- `BackendError` with the variants `SourceUnavailable`, `NotFound`,
+  `ActivationFailed`, `Internal`; all data-carrying variants are struct variants
+  so errors serialize correctly to JSON.
 
-Типы контракта сериализуются через `serde`, а имена полей и вариантов
-зафиксированы JSON-тестами. Благодаря этому ядро можно использовать как
-внутри процесса, так и за IPC-транспортом (например, JSON-over-Unix-socket).
+Contract types are serialized with `serde`, and field and variant names are
+fixed by JSON tests. This lets the core be used both in-process and over an IPC
+transport (for example, JSON over a Unix socket).
 
-## Системные порты
+## System ports
 
-`trish_backend::system` определяет небольшие трейты и нейтральные к ОС типы:
+`trish_backend::system` defines small traits and OS-neutral types:
 
-| Порт | Ответственность |
-|------|-----------------|
-| `AppCatalog` | список приложений (`AppRecord`) |
-| `IconResolver` | путь к существующему файлу иконки |
-| `AppLauncher` | запуск приложения (`AppRecord::command`) |
-| `Clipboard` | список истории (`ClipboardRecord`), чтение и запись `ClipboardContent` |
+| Port | Responsibility |
+|------|----------------|
+| `AppCatalog` | application list (`AppRecord`) |
+| `IconResolver` | path to an existing icon file |
+| `AppLauncher` | launching an application (`AppRecord::command`) |
+| `Clipboard` | history list (`ClipboardRecord`), reading and writing `ClipboardContent` |
 
-`AppRecord` содержит стабильный `id`, имя, необязательную короткую подпись,
-команду запуска и две ссылки на иконку — основную и запасную. `ClipboardRecord`
-приходит из адаптера уже с однострочным `preview` и проверенным `image`, а
-`ClipboardContent` представлен вариантами `Text(String)` и `Files(Vec<PathBuf>)`.
-Ядро не разбирает системные форматы и не знает, как устроен каталог приложений
-или буфер обмена конкретной ОС.
+`AppRecord` contains a stable `id`, a name, an optional short subtitle, a launch
+command, and two icon references — primary and fallback. `ClipboardRecord`
+arrives from the adapter with a single-line `preview` and a verified `image`
+already set, while `ClipboardContent` is represented by the variants
+`Text(String)` and `Files(Vec<PathBuf>)`. The core does not parse system formats
+and does not know how the application catalog or clipboard of a particular OS is
+structured.
 
-`SystemPorts` собирает четыре реализации в `Arc<dyn ...>`. `DefaultBackend`
-принимает порты через конструктор, поэтому тесты подменяют систему
-in-memory реализациями, а замена источника данных требует только нового
-адаптера.
+`SystemPorts` assembles the four implementations into `Arc<dyn ...>`.
+`DefaultBackend` accepts the ports through its constructor, so tests substitute
+the system with in-memory implementations, and replacing a data source requires
+only a new adapter.
 
-## Граница с адаптерами и интерфейсом
+## Boundary with adapters and the interface
 
-Ядро не содержит кода UI, Wayland, запуска процессов и работы с внешними
-утилитами. Системный адаптер (например, для `.desktop`-файлов и Linux),
-IPC-демон и интерфейс являются отдельными проектами и подключают
-`trish-api`/`trish-backend` как зависимости. Это позволяет переиспользовать
-ядро в разных фронтендах и на разных платформах без изменения кода ядра.
+The core contains no UI, Wayland, process launching, or external utility code.
+Alongside the core, the repository contains the Linux adapter
+`trish-platform-linux` (`.desktop` files, icons, process launching, clipboard
+history through `stash` and `wl-copy`) and the IPC daemon `trish-backendd`
+(JSON over a Unix socket). The interface remains a separate project and depends
+on `trish-api`/`trish-backend` as dependencies. This allows the core to be
+reused across frontends and platforms without changing the core code.
 
-## Тестирование
+## Testing
 
-- `crates/trish-api` проверяет JSON-форму запросов, ответов, активации и ошибок.
-- `crates/trish-backend/tests/backend.rs` проверяет поиск, ранжирование,
-  объединение истории, передачу превью, активацию, обновление кэшей и явные
-  ошибки через поддельные системные порты.
+- `crates/trish-api` verifies the JSON shape of requests, responses, activation,
+  and errors.
+- `crates/trish-backend/tests/backend.rs` verifies search, ranking, history
+  merging, preview forwarding, activation, cache refresh, and explicit errors
+  through fake system ports.

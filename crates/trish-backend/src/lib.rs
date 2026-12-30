@@ -1,7 +1,7 @@
-//! Бекенд Trish: поиск, выдача и активация результатов.
+//! Trish backend: searching, results, and activation.
 //!
-//! Бекенд не зависит от GPUI, Wayland и конкретной ОС. Вся системная
-//! совместимость подключается через порты из [`system`].
+//! The backend does not depend on GPUI, Wayland, or a specific OS. All system
+//! integration is connected through the ports in [`system`].
 
 mod backend;
 mod search;

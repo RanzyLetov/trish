@@ -1,0 +1,8 @@
+[package]
+name = "trish-platform-linux"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+trish-api.workspace = true
+trish-backend.workspace = true
